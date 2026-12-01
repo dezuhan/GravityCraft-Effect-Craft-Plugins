@@ -16,7 +16,7 @@
 */
 
 (function GravityCraft(host) {
-    var NAME = "GravityCraft", VERSION = "1.0.0", SECTION = "GravityCraft";
+    var NAME = "GravityCraft", VERSION = "1.1.0-Beta", SECTION = "GravityCraft";
 
     // ------------------------------------------------------------------ settings
 

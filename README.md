@@ -4,7 +4,7 @@
 
 Turn selected layers into physics bodies, simulate gravity, collisions, joints and buoyancy, then bake the result into standard Position and Rotation keyframes.
 
-![Version](https://img.shields.io/badge/version-1.0.0-4F9DFF?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.0--Beta-4F9DFF?style=flat-square)
 ![Host](https://img.shields.io/badge/host-EffectCraft-2b2b2b?style=flat-square)
 ![Engine](https://img.shields.io/badge/engine-2D%20physics-F2C744?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)

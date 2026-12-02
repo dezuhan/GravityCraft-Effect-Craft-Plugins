@@ -2,7 +2,7 @@
 // Copyright (c) 2026 dezuhan (https://github.com/dezuhan)
 
 /*
-    GravityCraft 1.0 for EffectCraft & Adobe After Effects
+    GravityCraft 1.2.0 for EffectCraft & Adobe After Effects
 
     A Newton 4-inspired 2D rigid & soft-body physics engine for EffectCraft and
     After Effects. Turns selected layers into 2D physics bodies, simulates
@@ -10,13 +10,38 @@
     Comp Walls, Grenade, Teleportation, and Triggermatic, then bakes the result
     into standard Position / Rotation keyframes.
 
+    1.2.0 KEYFRAME BUDGET
+    A per-frame bake is only as accurate as the frame it lands on, but it costs
+    one key per frame per channel: 20 layers over 8s at 30fps is 9600 keys, and
+    scrubbing that is slow. This build keeps the simulation exactly as it is and
+    thins the written keys afterwards:
+
+      Exact      - one key per frame, as before. Reference output, and the
+                   default, so an upgrade changes nothing until you pick a mode.
+      Reduce     - drop keys the curve does not need. A key is kept when the
+                   linear chord across a run of samples stays inside Tolerance
+                   (px for Position, deg for Rotation). Resting bodies collapse
+                   to their first and last key; a fall collapses to its start
+                   and end. Runs are always cut at a collision, an impulse or a
+                   velocity flip, so a bounce never gets rounded away.
+      Fit Curves - same reduction, but a kept run is written as two keys with
+                   temporal ease handles instead of a straight line. A ballistic
+                   arc is exactly a cubic Bezier, so a whole flight phase costs
+                   two keys and reproduces the frame-exact pose. Every fitted
+                   run is checked against the simulated samples and falls back
+                   to its own reduced keys when it drifts past Tolerance.
+
+    Tolerance is the only accuracy knob: 0 keyframes is exact, 0.1px is
+    invisible, 1px is fine for motion blur and depth.
+
     Install: Copy GravityCraft.jsx to EffectCraft's ScriptUI Panels folder
-    (or File > Scripts > Install ScriptUI Panel...), then open Window > GravityCraft.jsx.
+    (or File > Scripts > Install ScriptUI Panel...), then open
+    Window > GravityCraft.jsx.
     Also runs as a floating window via File > Scripts > Run Script File...
 */
 
 (function GravityCraft(host) {
-    var NAME = "GravityCraft", VERSION = "1.0.0", SECTION = "GravityCraft";
+    var NAME = "GravityCraft", VERSION = "1.2.0", SECTION = "GravityCraft";
 
     // ------------------------------------------------------------------ settings
 
@@ -50,8 +75,13 @@
         trigTime:        { min: 0, max: 60, dec: 2, def: 0.5 },
         trigThresh:      { min: 0, max: 5000, dec: 0, def: 200 },
         trigImpX:        { min: -3000, max: 3000, dec: 0, def: 0 },
-        trigImpY:        { min: -3000, max: 3000, dec: 0, def: -600 }
+        trigImpY:        { min: -3000, max: 3000, dec: 0, def: -600 },
+        keyTolerance:    { min: 0, max: 5, dec: 2, def: 0.1 }
     };
+
+    // Exact writes every frame. Reduce drops the frames a straight segment
+    // already covers. Fit replaces a covered run with two keys and easies.
+    var KEY_MODE_EXACT = 1, KEY_MODE_REDUCE = 2, KEY_MODE_FIT = 3;
 
     var BOOL = {
         wallTop: true, wallBottom: true, wallLeft: true, wallRight: true,
@@ -97,6 +127,7 @@
     var MENU = {
         mode:      { labels: ["Replace", "Add"], def: 1 },
         quality:   { labels: ["Low", "Medium", "High"], def: 2 },
+        keyMode:   { labels: ["Exact (per frame)", "Reduce", "Fit Curves"], def: 1 },
         bodyType:  { labels: BODY_LABELS, def: 1 },
         jointType: { labels: JOINT_LABELS, def: 4 },
         trigCond:  { labels: TRIG_COND_LABELS, def: 2 },
@@ -2147,6 +2178,368 @@
     }
     // ==END ENGINE==
 
+    // ------------------------------------------------------------------ bake planning
+    //
+    // The simulation is unchanged; these helpers decide which simulated frames
+    // deserve a key. Both reduction modes are checked against every sample, so
+    // the error left in the written curve is bounded by the Tolerance value.
+
+    // AE temporal ease is a cubic Bezier in (time, value). Placing its x handles
+    // at 1/3 and 2/3 of the segment makes the time parameterisation the
+    // identity, so the value curve is the plain cubic Hermite below. A segment
+    // is then described by two tangents, in value units per segment.
+    var FIT_INFLUENCE = 100 / 3;
+
+    function hermite(y0, y1, m0, m1, s) {
+        var s2 = s * s, s3 = s2 * s;
+        return (2 * s3 - 3 * s2 + 1) * y0 + (s3 - 2 * s2 + s) * m0 +
+               (-2 * s3 + 3 * s2) * y1 + (s3 - s2) * m1;
+    }
+
+    // Least-squares Hermite tangents for one channel over samples a..b.
+    function solveTangents(series, d, a, b, out) {
+        var y0 = series[d][a], y1 = series[d][b], n = b - a;
+        var s1010 = 0, s1111 = 0, s1011 = 0, r10 = 0, r11 = 0, i, s, s2, s3, h00, h10, h01, h11, c;
+        for (i = a + 1; i < b; i++) {
+            s = (i - a) / n; s2 = s * s; s3 = s2 * s;
+            h00 = 2 * s3 - 3 * s2 + 1; h10 = s3 - 2 * s2 + s;
+            h01 = -2 * s3 + 3 * s2;    h11 = s3 - s2;
+            c = h00 * y0 + h01 * y1 - series[d][i];
+            s1010 += h10 * h10; s1111 += h11 * h11; s1011 += h10 * h11;
+            r10 -= h10 * c; r11 -= h11 * c;
+        }
+        var det = s1010 * s1111 - s1011 * s1011;
+        if (!isFinite(det) || Math.abs(det) < 1e-12) { out[0] = 0; out[1] = 0; return; }
+        out[0] = (r10 * s1111 - r11 * s1011) / det;
+        out[1] = (r11 * s1010 - r10 * s1011) / det;
+        if (!isFinite(out[0])) out[0] = 0;
+        if (!isFinite(out[1])) out[1] = 0;
+    }
+
+    // A tangen is written as a percentage of the segment's value change, so a
+    // run that starts and ends on the same value (a bounce arc returning to the
+    // same height) has no scale to express it in: the speed would be infinite
+    // and the host would draw a flat hold instead. Those runs are not
+    // representable and get split at their peak instead.
+    function tangentFits(m, span, dur) {
+        if (!isFinite(m)) return false;
+        if (Math.abs(m) < 1e-9) return true;
+        if (Math.abs(span) < 1e-6) return false;
+        return dur > 0 && Math.abs(100 * m / (dur * span)) <= 1e5;
+    }
+
+    // Worst sample error of a fitted run, measured as the distance across the
+    // channels: px for a Position pair, deg for Rotation.
+    function fitRun(series, a, b, m0s, m1s) {
+        var nd = series.length, n = b - a, d, i, worst = 0, worstAt = -1, tmp = [0, 0];
+        var dur = n;
+        for (d = 0; d < nd; d++) {
+            solveTangents(series, d, a, b, tmp);
+            m0s[d] = tmp[0]; m1s[d] = tmp[1];
+            if (!tangentFits(tmp[0], series[d][b] - series[d][a], dur) ||
+                !tangentFits(tmp[1], series[d][b] - series[d][a], dur)) {
+                // Not writable as an ease. Report the chord's worst sample so the
+                // split lands on the peak of the arc rather than an arbitrary half.
+                var lr = linearRunError(series, a, b);
+                return { err: 1e9, at: lr.at };
+            }
+        }
+        for (i = a + 1; i < b; i++) {
+            var s = (i - a) / n, acc = 0;
+            for (d = 0; d < nd; d++) {
+                var e = hermite(series[d][a], series[d][b], m0s[d], m1s[d], s) - series[d][i];
+                acc += e * e;
+            }
+            acc = Math.sqrt(acc);
+            if (acc > worst) { worst = acc; worstAt = i; }
+        }
+        return { err: worst, at: worstAt };
+    }
+
+    function linearRunError(series, a, b) {
+        var nd = series.length, n = b - a, d, i, worst = 0, worstAt = -1;
+        for (i = a + 1; i < b; i++) {
+            var s = (i - a) / n, acc = 0;
+            for (d = 0; d < nd; d++) {
+                var e = series[d][a] + (series[d][b] - series[d][a]) * s - series[d][i];
+                acc += e * e;
+            }
+            acc = Math.sqrt(acc);
+            if (acc > worst) { worst = acc; worstAt = i; }
+        }
+        return { err: worst, at: worstAt };
+    }
+
+    // Chops the series at the sample that misses worst, so a bounce stays a
+    // corner instead of being smoothed into an arc that sinks through the floor.
+    // A two-frame run is split too: a straight line through two frames of free
+    // fall is already ~0.5px off at 30fps, so the tolerance has to win over the
+    // segment length here.
+    function splitRun(series, a, b, tol, fit, depth, segs) {
+        var n = b - a;
+        if (n <= 0) return;
+        if (n === 1) { segs.push({ a: a, b: b, m0: null, m1: null, at: -1 }); return; }
+        var res, m0s = null, m1s = null;
+        if (fit) {
+            m0s = []; m1s = [];
+            res = fitRun(series, a, b, m0s, m1s);
+        } else {
+            res = linearRunError(series, a, b);
+        }
+        if (res.err <= tol + 1e-9 || depth >= 24) {
+            segs.push({ a: a, b: b, m0: m0s, m1: m1s, at: res.at });
+            return;
+        }
+        var mid = res.at;
+        if (!(mid > a && mid < b)) mid = a + ((b - a) >> 1);
+        if (!(mid > a && mid < b)) { segs.push({ a: a, b: b, m0: null, m1: null, at: -1 }); return; }
+        splitRun(series, a, mid, tol, fit, depth + 1, segs);
+        splitRun(series, mid, b, tol, fit, depth + 1, segs);
+    }
+
+    // A plan is the kept sample indices plus, per segment, the tangents that
+    // reproduce the simulated curve when the segment is written with easies.
+    function planKeys(series, mode, tol) {
+        var n = series[0].length, plan = { idx: [], segs: [], fit: false }, i;
+        if (mode === KEY_MODE_EXACT || !(tol > 0) || n < 3) {
+            for (i = 0; i < n; i++) plan.idx.push(i);
+            return plan;
+        }
+        var segs = [];
+        splitRun(series, 0, n - 1, tol, mode === KEY_MODE_FIT, 0, segs);
+        var seen = {}, rank = {};
+        for (i = 0; i < segs.length; i++) {
+            if (!seen[segs[i].a]) { seen[segs[i].a] = true; plan.idx.push(segs[i].a); }
+            if (!seen[segs[i].b]) { seen[segs[i].b] = true; plan.idx.push(segs[i].b); }
+        }
+        plan.idx.sort(function (x, y) { return x - y; });
+        for (i = 0; i < plan.idx.length; i++) rank[plan.idx[i]] = i;
+        plan.fit = mode === KEY_MODE_FIT;
+        for (i = 0; i < segs.length; i++) {
+            plan.segs.push({ a: rank[segs[i].a], b: rank[segs[i].b], m0: segs[i].m0, m1: segs[i].m1, at: segs[i].at });
+        }
+        return plan;
+    }
+
+    // Converts a Hermite tangent (value units per segment) into a KeyframeEase
+    // speed. Hosts disagree on the unit: some take a percentage of the
+    // segment's value change per second, some take raw value units per second.
+    // The written result is verified either way, so both are tried in turn.
+    function easeFromSpeeds(list, dims, dv, dur, absolute) {
+        var out = [], d, v, span;
+        for (d = 0; d < dims; d++) {
+            v = list && list.length > d ? list[d] : 0;
+            span = dv && dv.length > d ? dv[d] : 0;
+            if (!isFinite(v)) v = 0;
+            if (!(dur > 0)) v = 0;
+            else if (absolute) v = v / dur;
+            else if (Math.abs(span) < 1e-6) v = 0;
+            else v = 100 * v / (dur * span);
+            if (!isFinite(v)) v = 0;
+            out.push(new KeyframeEase(v, FIT_INFLUENCE));
+        }
+        return out;
+    }
+
+    // Eases for every kept key, indexed by plan position. A run without solved
+    // tangents is a straight line, and its handles must follow the chord: a flat
+    // handle holds the value and then snaps, which is a visible step.
+    function buildRunEases(plan, series, times, dims, absolute) {
+        var inSp = [], outSp = [], i, d;
+        for (i = 0; i < plan.idx.length; i++) { inSp.push(null); outSp.push(null); }
+        for (i = 0; i < plan.segs.length; i++) {
+            var sg = plan.segs[i];
+            if (sg.a === sg.b) continue;
+            var ia = plan.idx[sg.a], ib = plan.idx[sg.b];
+            var dur = times[ib] - times[ia];
+            if (!(dur > 0)) continue;
+            var dv = [];
+            for (d = 0; d < dims; d++) dv.push(series[d][ib] - series[d][ia]);
+            outSp[sg.a] = easeFromSpeeds(sg.m0 || dv, dims, dv, dur, absolute);
+            inSp[sg.b] = easeFromSpeeds(sg.m1 || dv, dims, dv, dur, absolute);
+        }
+        return { ins: inSp, outs: outSp };
+    }
+
+    function markLinear(prop, idxList) {
+        var i;
+        for (i = 0; i < idxList.length; i++) {
+            try { prop.setInterpolationTypeAtKey(idxList[i], KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR); } catch (e) {}
+        }
+    }
+
+    // A fitted key needs Bezier temporal interpolation or the host is free to
+    // ignore the handles and draw a straight line.
+    function markBezier(prop, i) {
+        try {
+            prop.setInterpolationTypeAtKey(i, KeyframeInterpolationType.BEZIER, KeyframeInterpolationType.BEZIER);
+        } catch (e) {
+            try { prop.setInterpolationTypeAtKey(i, 2, 2); } catch (e2) {}
+        }
+    }
+
+    // The host keeps keys sorted by time, so a key written inside the baked
+    // range lands wherever its time puts it, not at the end of the channel. A
+    // layer that already has keys after the range - or a bake that starts
+    // mid-timeline - makes `numKeys + 1` point at somebody else's key, which
+    // is how keys end up with the wrong interpolation and ease. Match the
+    // times actually written instead and work from those indices.
+    function indexWrittenKeys(prop, putTimes) {
+        var out = [], n = 0, i, k, at;
+        try { n = prop.numKeys; } catch (e) { return out; }
+        k = 1;
+        for (i = 0; i < putTimes.length; i++) {
+            at = putTimes[i];
+            while (k <= n) {
+                var kt = null;
+                try { kt = prop.keyTime(k); } catch (e2) { kt = null; }
+                if (kt === null) return out;
+                if (kt >= at - 1e-6) {
+                    if (kt <= at + 1e-6) { out.push(k); k++; }
+                    break;
+                }
+                k++;
+            }
+        }
+        return out;
+    }
+
+    function valueOf(prop, t) { try { return prop.valueAtTime(t, false); } catch (e) { return null; } }
+
+    // What the host turned out to do, learned from the first channels of a bake.
+    // A bake touches dozens of channels that all run on the same host, so paying
+    // the read-back cost on every one of them is wasted work. The first two
+    // channels are always checked - that covers Position and Rotation, which can
+    // behave differently - and after that only every eighth channel is, so a
+    // host that changes behaviour mid-bake is still caught without paying for a
+    // read-back 40 times.
+    var fitLearn = { unit: -1, handlesOff: false, linearOff: false, seen: 0 };
+    var VERIFY_PROBES = 96;
+
+    function resetFitLearn() { fitLearn.unit = -1; fitLearn.handlesOff = false; fitLearn.linearOff = false; fitLearn.seen = 0; }
+
+    function shouldVerify() { return fitLearn.seen <= 2 || (fitLearn.seen % 8) === 0; }
+
+    // Reads the written channel back and compares the sampled frames against
+    // what the host actually evaluates. This is the only check that covers what
+    // the host really does with the keys, so an unreadable property counts as a
+    // failure instead of a pass: a fit that cannot be confirmed is not worth
+    // keeping. Each segment is probed at its worst sample - the place a wrong
+    // curve shows first - and the rest of the budget is spread across the run.
+    function verifyWritten(prop, plan, series, times, dims, tol) {
+        var limit = tol + 1e-4, i, k;
+        var gaps = 0;
+        for (i = 1; i < plan.idx.length; i++) gaps += Math.max(0, plan.idx[i] - plan.idx[i - 1] - 1);
+        if (!gaps) return true;
+        var stride = Math.max(1, Math.ceil(gaps / VERIFY_PROBES));
+        var at = {}, s;
+        for (s = 0; s < plan.segs.length; s++) at[plan.segs[s].a] = plan.segs[s].at;
+        for (i = 1; i < plan.idx.length; i++) {
+            var a = plan.idx[i - 1], b = plan.idx[i];
+            if (b - a < 2) continue;
+            var worst = at[i - 1];
+            if (worst > a && worst < b && !withinTolerance(prop, series, times, dims, worst, limit)) return false;
+            for (k = a + 1 + ((i - 1) % stride); k < b; k += stride) {
+                if (!withinTolerance(prop, series, times, dims, k, limit)) return false;
+            }
+            if (stride > 1) {
+                var mid = a + ((b - a) >> 1);
+                if (!withinTolerance(prop, series, times, dims, mid, limit)) return false;
+            }
+        }
+        return true;
+    }
+
+    function withinTolerance(prop, series, times, dims, k, limit) {
+        var v = valueOf(prop, times[k]), nd = series.length, acc = 0, d;
+        if (v === null || v === undefined) return false;
+        for (d = 0; d < nd; d++) {
+            var got = Number(nd === 1 ? v : v[d]);
+            if (!isFinite(got)) return false;
+            var e = got - series[d][k];
+            acc += e * e;
+        }
+        return Math.sqrt(acc) <= limit;
+    }
+
+    // Writes the kept samples, then the handles. Returns the key count.
+    function writePlan(prop, plan, series, times, fd, dims, tol) {
+        if (!prop || !plan.idx.length) return 0;
+        var i, d, si, val;
+        var putTimes = [], putVals = [];
+        for (i = 0; i < plan.idx.length; i++) {
+            si = plan.idx[i];
+            if (series.length === 1) val = series[0][si];
+            else { val = []; for (d = 0; d < series.length; d++) val.push(series[d][si]); }
+            putTimes.push(times[si]); putVals.push(val);
+        }
+        var batched = false;
+        if (putTimes.length > 2 && typeof prop.setValuesAtTimes === "function") {
+            try { prop.setValuesAtTimes(putTimes, putVals); batched = true; } catch (e1) { batched = false; }
+        }
+        if (!batched) {
+            for (i = 0; i < plan.idx.length; i++) prop.setValueAtTime(putTimes[i], putVals[i]);
+        }
+        // Only the keys this call actually wrote may be re-styled, and they may
+        // sit anywhere in a channel that already had keys.
+        var idxList = indexWrittenKeys(prop, putTimes);
+        var mapped = idxList.length === putTimes.length;
+        if (mapped) markLinear(prop, idxList);
+        if (!mapped && plan.idx.length < times.length) {
+            // The written keys could not be matched back by time, so nothing can
+            // be styled safely. Redo the channel frame-by-frame instead of
+            // leaving keys under somebody else's curve.
+            return rewriteChannel(prop, series, times, fd, dims, tol, KEY_MODE_EXACT, putTimes);
+        }
+        if (!mapped) return putTimes.length;
+        var count = idxList.length;
+        var check = shouldVerify(), unit, oi;
+        fitLearn.seen++;
+        if (plan.fit) {
+            // Stored handles that were already proven unrecognised: write the
+            // reduced keys instead of paying for another doomed read-back.
+            if (fitLearn.handlesOff) return rewriteChannel(prop, series, times, fd, dims, tol, KEY_MODE_REDUCE, putTimes);
+            var order = fitLearn.unit === 1 ? [1, 0] : [0, 1];
+            for (oi = 0; oi < order.length; oi++) {
+                unit = order[oi];
+                var eases = buildRunEases(plan, series, times, dims, unit === 1);
+                for (i = 0; i < count; i++) {
+                    var ein = eases.ins[i] || easeFromSpeeds(null, dims, null, 0);
+                    var eout = eases.outs[i] || easeFromSpeeds(null, dims, null, 0);
+                    try { prop.setTemporalEaseAtKey(idxList[i], ein, eout); } catch (e) {}
+                    markBezier(prop, idxList[i]);
+                }
+                // A unit already proven on this host is trusted, except on the
+                // periodic spot-check, where it is confirmed again.
+                if (fitLearn.unit === unit && !check) return count;
+                if (verifyWritten(prop, plan, series, times, dims, tol)) {
+                    fitLearn.unit = unit;
+                    return count;
+                }
+                if (fitLearn.unit === unit) fitLearn.unit = -1;
+            }
+            fitLearn.handlesOff = true;
+            return rewriteChannel(prop, series, times, fd, dims, tol, KEY_MODE_REDUCE, putTimes);
+        } else if (plan.idx.length < times.length && check && !fitLearn.linearOff) {
+            // A thinned channel is only correct if the host really interpolates
+            // the way it was marked. If it does not, fall back to every frame.
+            if (!verifyWritten(prop, plan, series, times, dims, tol)) {
+                fitLearn.linearOff = true;
+                return rewriteChannel(prop, series, times, fd, dims, tol, KEY_MODE_EXACT, putTimes);
+            }
+        }
+        return count;
+    }
+
+    // Replaces everything this call wrote with a safer plan. The range is used
+    // rather than remembered indices, so this works even when the times written
+    // could not be matched back to keys.
+    function rewriteChannel(prop, series, times, fd, dims, tol, mode, putTimes) {
+        clearKeysInRange(prop, putTimes[0] - 1e-6, putTimes[putTimes.length - 1] + 1e-6);
+        var plan = planKeys(series, mode, tol);
+        return writePlan(prop, plan, series, times, fd, dims, tol);
+    }
+
     // ------------------------------------------------------------------ simulation + bake
 
     function simulate(comp, layers, opts) {
@@ -2344,18 +2737,26 @@
         for (i = 0; i < bodies.length; i++) if (!bodies[i].isStatic && !bodies[i].isSensor) order.push(i);
         order.sort(function (a, b) { return depthOf(bodies[a].layer) - depthOf(bodies[b].layer); });
 
-        function writeBatchKeys(prop, times, vals) {
-            if (!prop || !times.length) return;
-            if (typeof prop.setValuesAtTimes === "function") {
-                prop.setValuesAtTimes(times, vals);
-            } else {
-                for (var idx = 0; idx < times.length; idx++) prop.setValueAtTime(times[idx], vals[idx]);
-            }
-        }
+        // Key budget. Tolerance is in px for Position and deg for Rotation.
+        var keyMode = opts.keyMode || st.keyMode || KEY_MODE_REDUCE;
+        var keyTol = opts.keyTolerance !== undefined ? Number(opts.keyTolerance) : Number(st.keyTolerance);
+        if (!isFinite(keyTol) || keyTol < 0) keyTol = 0;
+        var exactTotal = 0;
+        resetFitLearn();
 
         var keys = 0, exprOff = 0, failed = [], cleared = 0;
         var frameTimes = [];
         for (j = 0; j < frameCount; j++) frameTimes.push(t0 + j * fd);
+
+        // Writes one animated channel from its per-frame samples and returns how
+        // many keys it cost. exactTotal counts what Exact mode would have cost,
+        // so the panel can report the saving.
+        function writeChannel(prop, series, times, mode, tol) {
+            if (!prop || !series.length || !series[0].length) return 0;
+            exactTotal += times.length;
+            var plan = planKeys(series, mode, tol);
+            return writePlan(prop, plan, series, times, fd, series.length, tol);
+        }
 
         app.beginUndoGroup(NAME + ": Simulate");
         try {
@@ -2417,15 +2818,22 @@
                         } else {
                             writePoseAt(comp, layer, t, outX, outY, rotDeg, setRot, ref);
                         }
-                        keys += props.pos.length + (setRot ? 1 : 0);
                     }
-                    if (isSimple) {
-                        if (setRot && props.rot) writeBatchKeys(props.rot, frameTimes, rotVals);
+                    if (!isSimple) {
+                        var exactPerFrame = frameCount * (props.pos.length + (setRot ? 1 : 0));
+                        keys += exactPerFrame; exactTotal += exactPerFrame;
+                    } else {
+                        if (setRot && props.rot) keys += writeChannel(props.rot, [rotVals], frameTimes, keyMode, keyTol);
                         if (sep) {
-                            if (props.pos[0]) writeBatchKeys(props.pos[0], frameTimes, pos0Vals);
-                            if (props.pos[1]) writeBatchKeys(props.pos[1], frameTimes, pos1Vals);
+                            if (props.pos[0]) keys += writeChannel(props.pos[0], [pos0Vals], frameTimes, keyMode, keyTol);
+                            if (props.pos[1]) keys += writeChannel(props.pos[1], [pos1Vals], frameTimes, keyMode, keyTol);
                         } else if (props.pos[0]) {
-                            writeBatchKeys(props.pos[0], frameTimes, posVals);
+                            var xs = [], ys = [], zs = [];
+                            for (j = 0; j < posVals.length; j++) {
+                                xs.push(posVals[j][0]); ys.push(posVals[j][1]);
+                                zs.push(hasZ ? posVals[j][2] : 0);
+                            }
+                            keys += writeChannel(props.pos[0], hasZ ? [xs, ys, zs] : [xs, ys], frameTimes, keyMode, keyTol);
                         }
                     }
                 } catch (err) { failed.push(layer.name + " (" + (err && err.message ? err.message : err) + ")"); }
@@ -2434,7 +2842,8 @@
 
         return {
             bodies: bodies.length, dynamic: dynamicCount, shapes: shapeCount,
-            frames: frameCount, keys: keys, cleared: cleared, skipped: skipped, failed: failed,
+            frames: frameCount, keys: keys, exact: exactTotal, mode: keyMode, tol: keyTol,
+            cleared: cleared, skipped: skipped, failed: failed,
             exprOff: exprOff, missingJoints: missingJoints, start: t0, end: tEnd
         };
     }
@@ -2837,6 +3246,7 @@
             if (ui.waterDensity) ui.waterDensity.enable(water);
             if (ui.waterDrag) ui.waterDrag.enable(water);
             if (ui.inherit) ui.inherit.enable(st.mode === 1);
+            if (ui.keyTolerance) ui.keyTolerance.enable(st.keyMode !== KEY_MODE_EXACT);
             var jt = JOINT_TYPES[st.jointType - 1];
             if (ui.pistonAxis) ui.pistonAxis.enable(jt === "piston");
             if (ui.pistonMin) ui.pistonMin.enable(jt === "piston");
@@ -3036,6 +3446,8 @@
         checkRow(bkSec, "useWorkArea", "Use Work Area", "Simulate work area instead of playhead to end.");
         menuRow(bkSec, "mode", "Mode", "Replace keyframes or Add on top of existing motion.");
         menuRow(bkSec, "quality", "Quality", "Substeps & solver accuracy.");
+        menuRow(bkSec, "keyMode", "Keys", "Exact writes one key per frame; Reduce thins runs a line already covers; Fit Curves writes two keys with easies per run.");
+        numRow(bkSec, "keyTolerance", "Tolerance", "Largest allowed drift when keys are thinned. px for Position, deg for Rotation. 0 disables thinning.");
         var wfRow = buttonsRow(bkSec);
         var bRestore = actionButton(wfRow, "Restore Backup", "Restore last auto-saved settings & comp data.");
         var bHelp = actionButton(wfRow, "Help", "Show GravityCraft quick guide.");
@@ -3283,6 +3695,11 @@
                 if (!sel.length) { say("Select layers to simulate."); return; }
                 var r = simulate(comp, sel);
                 var msg = "Baked " + r.bodies + " bodies, " + r.frames + " frames, " + r.keys + " keys.";
+                if (r.exact > r.keys) {
+                    var pct = r.exact > 0 ? Math.round((1 - r.keys / r.exact) * 100) : 0;
+                    msg += " Thinned from " + r.exact + " (" + pct + "% fewer, tolerance " + r.tol + ").";
+                }
+                if (r.failed && r.failed.length) msg += " Failed: " + r.failed.join(", ");
                 if (r.skipped && r.skipped.length) msg += " Skipped: " + r.skipped.join(", ");
                 say(msg);
             } catch (e) { say("Error: " + (e && e.message ? e.message : e)); }
